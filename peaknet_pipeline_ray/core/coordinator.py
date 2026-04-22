@@ -14,7 +14,7 @@ Key design principles:
 
 import ray
 import logging
-from typing import Set, Dict, Any
+from typing import Dict, Any
 import time
 
 logging.basicConfig(level=logging.INFO)
@@ -35,7 +35,7 @@ class StreamingCoordinator:
     def __init__(self):
         """Initialize the coordinator."""
         self.producers_finished = set()  # Set of finished producer IDs
-        self.actors_finished = set()     # Set of finished actor IDs
+        self.actors_finished = set()  # Set of finished actor IDs
         self.expected_producers = 0
         self.expected_actors = 0
         self.state = "INITIALIZED"
@@ -77,7 +77,9 @@ class StreamingCoordinator:
         if len(self.producers_finished) >= self.expected_producers:
             self.state = "PRODUCERS_FINISHED"
             elapsed = time.time() - self.start_time
-            logging.info(f"All {self.expected_producers} producers finished in {elapsed:.2f}s")
+            logging.info(
+                f"All {self.expected_producers} producers finished in {elapsed:.2f}s"
+            )
 
     def request_signal_shutdown(self, reason: str = "SIGINT/SIGTERM received") -> None:
         """Request immediate shutdown due to external signal.
@@ -93,7 +95,7 @@ class StreamingCoordinator:
         self.state = "SIGNAL_SHUTDOWN"
 
         logging.info(f"Signal shutdown requested: {reason}")
-        logging.info(f"Actors will be notified to shutdown gracefully")
+        logging.info("Actors will be notified to shutdown gracefully")
 
     def all_producers_finished(self) -> bool:
         """Check if all expected producers have finished.
@@ -161,17 +163,17 @@ class StreamingCoordinator:
             Dictionary with current state information
         """
         return {
-            'state': self.state,
-            'producers_finished': len(self.producers_finished),
-            'expected_producers': self.expected_producers,
-            'actors_finished': len(self.actors_finished),
-            'expected_actors': self.expected_actors,
-            'all_producers_finished': self.all_producers_finished(),
-            'uptime_seconds': time.time() - self.start_time,
-            'finished_producer_ids': list(self.producers_finished),
-            'finished_actor_ids': list(self.actors_finished),
-            'signal_shutdown_requested': self.signal_shutdown_requested,
-            'shutdown_reason': self.shutdown_reason
+            "state": self.state,
+            "producers_finished": len(self.producers_finished),
+            "expected_producers": self.expected_producers,
+            "actors_finished": len(self.actors_finished),
+            "expected_actors": self.expected_actors,
+            "all_producers_finished": self.all_producers_finished(),
+            "uptime_seconds": time.time() - self.start_time,
+            "finished_producer_ids": list(self.producers_finished),
+            "finished_actor_ids": list(self.actors_finished),
+            "signal_shutdown_requested": self.signal_shutdown_requested,
+            "shutdown_reason": self.shutdown_reason,
         }
 
     def is_completed(self) -> bool:
@@ -183,7 +185,12 @@ class StreamingCoordinator:
         return self.state == "COMPLETED"
 
 
-def create_streaming_coordinator(expected_producers: int, expected_actors: int) -> ray.actor.ActorHandle:
+STREAMING_COORDINATOR_NAME = "streaming_coordinator"
+
+
+def create_streaming_coordinator(
+    expected_producers: int, expected_actors: int
+) -> ray.actor.ActorHandle:
     """Convenience function to create and configure a streaming coordinator.
 
     Args:
@@ -193,7 +200,11 @@ def create_streaming_coordinator(expected_producers: int, expected_actors: int) 
     Returns:
         Ray actor handle for the coordinator
     """
-    coordinator = StreamingCoordinator.remote()
+    coordinator = StreamingCoordinator.options(
+        name=STREAMING_COORDINATOR_NAME,
+        namespace="peaknet-pipeline",
+        lifetime="detached",
+    ).remote()
     ray.get(coordinator.set_expected_counts.remote(expected_producers, expected_actors))
     return coordinator
 
@@ -219,7 +230,9 @@ if __name__ == "__main__":
     ray.get(coordinator.register_producer_finished.remote("producer_1"))
 
     # Check if actors should shutdown
-    should_shutdown = ray.get(coordinator.should_actor_shutdown.remote(queue_empty=True))
+    should_shutdown = ray.get(
+        coordinator.should_actor_shutdown.remote(queue_empty=True)
+    )
     print(f"Should actors shutdown? {should_shutdown}")
 
     # Register actors finishing

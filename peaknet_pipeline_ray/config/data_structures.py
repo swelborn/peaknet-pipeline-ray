@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import Dict, Any, Union, Optional, TYPE_CHECKING
 import torch
 import numpy as np
-import time
 import ray
 
 if TYPE_CHECKING:
@@ -22,19 +21,28 @@ class PipelineInput:
     1. Direct mode: image_data is a torch.Tensor (for backward compatibility)
     2. ObjectRef mode: image_data_ref is a Ray ObjectRef to numpy array (for performance)
     """
-    image_data: Optional[torch.Tensor] = None    # Direct tensor (backward compatibility)
-    image_data_ref: Optional[ray.ObjectRef] = None  # ObjectRef to numpy array (performance mode)
-    metadata: Dict[str, Any] = None              # Pass-through data: photon_energy, timestamp, run_id, etc.
-    batch_id: str = None                         # Tracking identifier for this batch
+
+    image_data: Optional[torch.Tensor] = None  # Direct tensor (backward compatibility)
+    image_data_ref: Optional[ray.ObjectRef] = (
+        None  # ObjectRef to numpy array (performance mode)
+    )
+    metadata: Dict[str, Any] = (
+        None  # Pass-through data: photon_energy, timestamp, run_id, etc.
+    )
+    batch_id: str = None  # Tracking identifier for this batch
 
     def __post_init__(self):
         """Validate the input data structure."""
         if self.image_data is None and self.image_data_ref is None:
             raise ValueError("Either image_data or image_data_ref must be provided")
         if self.image_data is not None and self.image_data_ref is not None:
-            raise ValueError("Only one of image_data or image_data_ref should be provided")
+            raise ValueError(
+                "Only one of image_data or image_data_ref should be provided"
+            )
 
-        if self.image_data is not None and not isinstance(self.image_data, torch.Tensor):
+        if self.image_data is not None and not isinstance(
+            self.image_data, torch.Tensor
+        ):
             raise TypeError("image_data must be a torch.Tensor")
 
         if not isinstance(self.metadata, dict):
@@ -43,7 +51,9 @@ class PipelineInput:
             raise TypeError("batch_id must be a string")
 
     @classmethod
-    def from_numpy_array(cls, numpy_array: np.ndarray, metadata: Dict[str, Any], batch_id: str) -> 'PipelineInput':
+    def from_numpy_array(
+        cls, numpy_array: np.ndarray, metadata: Dict[str, Any], batch_id: str
+    ) -> "PipelineInput":
         """Create PipelineInput with numpy array stored as ObjectRef for optimal performance.
 
         IMPORTANT: Ray ObjectRef Preservation
@@ -61,14 +71,12 @@ class PipelineInput:
             PipelineInput with image_data_ref pointing to numpy array in Ray object store
         """
         array_ref = ray.put(numpy_array)  # Zero-copy storage in plasma
-        return cls(
-            image_data_ref=array_ref,
-            metadata=metadata,
-            batch_id=batch_id
-        )
+        return cls(image_data_ref=array_ref, metadata=metadata, batch_id=batch_id)
 
     @classmethod
-    def from_torch_tensor(cls, tensor: torch.Tensor, metadata: Dict[str, Any], batch_id: str) -> 'PipelineInput':
+    def from_torch_tensor(
+        cls, tensor: torch.Tensor, metadata: Dict[str, Any], batch_id: str
+    ) -> "PipelineInput":
         """Create PipelineInput with torch tensor (backward compatibility).
 
         Args:
@@ -79,11 +87,7 @@ class PipelineInput:
         Returns:
             PipelineInput with direct tensor storage
         """
-        return cls(
-            image_data=tensor,
-            metadata=metadata,
-            batch_id=batch_id
-        )
+        return cls(image_data=tensor, metadata=metadata, batch_id=batch_id)
 
     def get_torch_tensor(self, device: str = "cpu") -> torch.Tensor:
         """Get image data as torch tensor, regardless of storage mode.
@@ -103,7 +107,7 @@ class PipelineInput:
         else:
             # ObjectRef mode - get numpy array and convert
             numpy_array = ray.get(self.image_data_ref)  # Zero-copy from plasma
-            tensor = torch.from_numpy(numpy_array)      # Zero-copy view
+            tensor = torch.from_numpy(numpy_array)  # Zero-copy view
             if device != "cpu":
                 tensor = tensor.to(device)  # Copy to GPU only when needed
             return tensor
@@ -134,23 +138,37 @@ class PipelineOutput:
     1. Direct mode: predictions is a torch.Tensor (for backward compatibility)
     2. ObjectRef mode: predictions_ref is a Ray ObjectRef to numpy array (for performance)
     """
-    predictions: Optional[torch.Tensor] = None      # Direct tensor (backward compatibility)
-    predictions_ref: Optional[ray.ObjectRef] = None # ObjectRef to numpy array (performance mode)
-    metadata: Dict[str, Any] = None                 # Exact pass-through from input
-    batch_id: str = None                            # Same tracking identifier from input
+
+    predictions: Optional[torch.Tensor] = None  # Direct tensor (backward compatibility)
+    predictions_ref: Optional[ray.ObjectRef] = (
+        None  # ObjectRef to numpy array (performance mode)
+    )
+    metadata: Dict[str, Any] = None  # Exact pass-through from input
+    batch_id: str = None  # Same tracking identifier from input
 
     # NEW: For cheetah/crystfel integration - detector image reconstruction in Q2→W
-    original_image_ref: Optional[ray.ObjectRef] = None  # ObjectRef to preprocessed detector image
-    preprocessing_metadata: Optional['PreprocessingMetadata'] = None  # 4D shape metadata for reconstruction
+    original_image_ref: Optional[ray.ObjectRef] = (
+        None  # ObjectRef to preprocessed detector image
+    )
+    original_image: Optional[Any] = (
+        None  # Direct numpy array fallback if ObjectRef owner has exited
+    )
+    preprocessing_metadata: Optional["PreprocessingMetadata"] = (
+        None  # 4D shape metadata for reconstruction
+    )
 
     def __post_init__(self):
         """Validate the output data structure."""
         if self.predictions is None and self.predictions_ref is None:
             raise ValueError("Either predictions or predictions_ref must be provided")
         if self.predictions is not None and self.predictions_ref is not None:
-            raise ValueError("Only one of predictions or predictions_ref should be provided")
+            raise ValueError(
+                "Only one of predictions or predictions_ref should be provided"
+            )
 
-        if self.predictions is not None and not isinstance(self.predictions, torch.Tensor):
+        if self.predictions is not None and not isinstance(
+            self.predictions, torch.Tensor
+        ):
             raise TypeError("predictions must be a torch.Tensor")
 
         if not isinstance(self.metadata, dict):
@@ -159,9 +177,14 @@ class PipelineOutput:
             raise TypeError("batch_id must be a string")
 
     @classmethod
-    def from_numpy_array(cls, numpy_predictions: np.ndarray, metadata: Dict[str, Any],
-                        batch_id: str, original_image_ref: Optional[ray.ObjectRef] = None,
-                        preprocessing_metadata: Optional['PreprocessingMetadata'] = None) -> 'PipelineOutput':
+    def from_numpy_array(
+        cls,
+        numpy_predictions: np.ndarray,
+        metadata: Dict[str, Any],
+        batch_id: str,
+        original_image_ref: Optional[ray.ObjectRef] = None,
+        preprocessing_metadata: Optional["PreprocessingMetadata"] = None,
+    ) -> "PipelineOutput":
         """Create PipelineOutput with numpy array stored as ObjectRef for optimal performance.
 
         Args:
@@ -180,7 +203,7 @@ class PipelineOutput:
             metadata=metadata,
             batch_id=batch_id,
             original_image_ref=original_image_ref,
-            preprocessing_metadata=preprocessing_metadata
+            preprocessing_metadata=preprocessing_metadata,
         )
 
     @classmethod
@@ -190,8 +213,8 @@ class PipelineOutput:
         predictions: Union[torch.Tensor, np.ndarray],
         start_time: float = None,  # Kept for backward compatibility but not used
         original_image_ref: Optional[ray.ObjectRef] = None,  # NEW
-        preprocessing_metadata: Optional['PreprocessingMetadata'] = None  # NEW
-    ) -> 'PipelineOutput':
+        preprocessing_metadata: Optional["PreprocessingMetadata"] = None,  # NEW
+    ) -> "PipelineOutput":
         """Create PipelineOutput from PipelineInput and model predictions.
 
         Args:
@@ -210,7 +233,7 @@ class PipelineOutput:
                 metadata=pipeline_input.metadata.copy(),  # Deep copy to prevent modification
                 batch_id=pipeline_input.batch_id,
                 original_image_ref=original_image_ref,
-                preprocessing_metadata=preprocessing_metadata
+                preprocessing_metadata=preprocessing_metadata,
             )
         else:  # numpy array
             return cls.from_numpy_array(
@@ -218,7 +241,7 @@ class PipelineOutput:
                 metadata=pipeline_input.metadata.copy(),
                 batch_id=pipeline_input.batch_id,
                 original_image_ref=original_image_ref,
-                preprocessing_metadata=preprocessing_metadata
+                preprocessing_metadata=preprocessing_metadata,
             )
 
     def get_torch_tensor(self, device: str = "cpu") -> torch.Tensor:
@@ -239,7 +262,7 @@ class PipelineOutput:
         else:
             # ObjectRef mode - get numpy array and convert
             numpy_array = ray.get(self.predictions_ref)  # Zero-copy from plasma
-            tensor = torch.from_numpy(numpy_array)       # Zero-copy view
+            tensor = torch.from_numpy(numpy_array)  # Zero-copy view
             if device != "cpu":
                 tensor = tensor.to(device)  # Copy to GPU only when needed
             return tensor

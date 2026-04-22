@@ -9,23 +9,30 @@ particularly for testing memory transfer patterns and pipeline performance.
 import torch
 from torch import nn
 import os
-from pathlib import Path
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple
 from contextlib import nullcontext
 
 # PeakNet imports
 try:
     from peaknet.modeling.convnextv2_bifpn_net import (
-        PeakNet, PeakNetConfig, SegHeadConfig
+        PeakNet,
+        PeakNetConfig,
+        SegHeadConfig,
     )
     from peaknet.modeling.bifpn_config import (
-        BiFPNConfig, BiFPNBlockConfig, BNConfig, FusionConfig
+        BiFPNConfig,
+        BiFPNBlockConfig,
+        BNConfig,
+        FusionConfig,
     )
     from transformers.models.convnextv2.configuration_convnextv2 import ConvNextV2Config
+
     PEAKNET_AVAILABLE = True
 except ImportError:
     PEAKNET_AVAILABLE = False
-    print("Warning: PeakNet not available. Make sure peaknet is installed and accessible")
+    print(
+        "Warning: PeakNet not available. Make sure peaknet is installed and accessible"
+    )
 
 
 def create_autocast_context(device: str, precision_dtype: str):
@@ -42,22 +49,28 @@ def create_autocast_context(device: str, precision_dtype: str):
     """
     # Map string dtype to torch dtype
     dtype_mapping = {
-        'float32': torch.float32,
-        'bfloat16': torch.bfloat16,
-        'float16': torch.float16
+        "float32": torch.float32,
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
     }
 
     if precision_dtype not in dtype_mapping:
-        raise ValueError(f"Unsupported precision dtype: {precision_dtype}. "
-                        f"Supported types: {list(dtype_mapping.keys())}")
+        raise ValueError(
+            f"Unsupported precision dtype: {precision_dtype}. "
+            f"Supported types: {list(dtype_mapping.keys())}"
+        )
 
     mixed_precision_dtype = dtype_mapping[precision_dtype]
 
     # Determine device type for autocast
-    device_type = 'cuda' if 'cuda' in device else 'cpu'
+    device_type = "cuda" if "cuda" in device else "cpu"
 
     # Match training script logic exactly: nullcontext for CPU, autocast for CUDA
-    return nullcontext() if device_type == 'cpu' else torch.amp.autocast(device_type=device_type, dtype=mixed_precision_dtype)
+    return (
+        nullcontext()
+        if device_type == "cpu"
+        else torch.amp.autocast(device_type=device_type, dtype=mixed_precision_dtype)
+    )
 
 
 class PeakNetForProfiling(nn.Module):
@@ -68,7 +81,9 @@ class PeakNetForProfiling(nn.Module):
     pipeline and optimize for profiling different memory transfer patterns.
     """
 
-    def __init__(self, peaknet_model: nn.Module, num_classes: int = 2, autocast_context=None):
+    def __init__(
+        self, peaknet_model: nn.Module, num_classes: int = 2, autocast_context=None
+    ):
         """
         Initialize wrapper around PeakNet model.
 
@@ -82,20 +97,26 @@ class PeakNetForProfiling(nn.Module):
         self.autocast_context = autocast_context
         # Get num_classes from PeakNet model config (correct access path)
         try:
-            if hasattr(peaknet_model, 'config') and hasattr(peaknet_model.config, 'seg_head'):
+            if hasattr(peaknet_model, "config") and hasattr(
+                peaknet_model.config, "seg_head"
+            ):
                 self.num_classes = peaknet_model.config.seg_head.num_classes
                 print(f"✓ Got num_classes from model config: {self.num_classes}")
             else:
                 self.num_classes = num_classes
-                print(f"⚠ Could not access model.config.seg_head.num_classes, using default: {num_classes}")
+                print(
+                    f"⚠ Could not access model.config.seg_head.num_classes, using default: {num_classes}"
+                )
         except Exception as e:
             self.num_classes = num_classes
-            print(f"⚠ Error accessing model config ({e}), using default num_classes: {num_classes}")
+            print(
+                f"⚠ Error accessing model config ({e}), using default num_classes: {num_classes}"
+            )
 
         # Add device verification
         try:
             model_device = next(peaknet_model.parameters()).device
-            if model_device.type == 'cuda':
+            if model_device.type == "cuda":
                 print(f"✓ PeakNet model on GPU: {model_device}")
             else:
                 print(f"⚠ PeakNet model on CPU: {model_device}")
@@ -113,7 +134,11 @@ class PeakNetForProfiling(nn.Module):
             Segmentation output of shape [batch_size, num_classes, height, width]
         """
         # Run PeakNet inference with mixed precision context
-        autocast_ctx = self.autocast_context if self.autocast_context is not None else nullcontext()
+        autocast_ctx = (
+            self.autocast_context
+            if self.autocast_context is not None
+            else nullcontext()
+        )
         with autocast_ctx:
             output = self.peaknet_model(x)
         return output
@@ -129,20 +154,20 @@ class PeakNetForProfiling(nn.Module):
         return self
 
 
-
-
 def create_peaknet_model(
     peaknet_config: dict,
     weights_path: Optional[str] = None,
-    device: str = 'cuda:0'
+    device: str = "cuda:0",
+    state_dict=None,
 ) -> PeakNetForProfiling:
     """
     Create PeakNet model from configuration dictionary.
 
     Args:
         peaknet_config: PeakNet configuration dict with model parameters
-        weights_path: Optional path to pre-trained weights
+        weights_path: Optional path to pre-trained weights (used only if state_dict is None)
         device: Device to place model on
+        state_dict: Optional pre-loaded state dict (bypasses disk read; takes priority over weights_path)
 
     Returns:
         PeakNetForProfiling model ready for inference
@@ -153,7 +178,7 @@ def create_peaknet_model(
     # Import our native configuration
     from ..config.peaknet_config import create_peaknet_config_from_dict
 
-    print(f"Creating PeakNet model from native configuration")
+    print("Creating PeakNet model from native configuration")
 
     # Extract model configuration - should be under 'model' key to match original structure
     model_config = peaknet_config.get("model", peaknet_config)
@@ -180,16 +205,21 @@ def create_peaknet_model(
     model.init_weights()
 
     # Load weights if provided
-    if weights_path and os.path.exists(weights_path):
-        print(f"Loading weights from {weights_path}")
-        state_dict = torch.load(weights_path, map_location='cpu')
+    if state_dict is not None:
+        print("Loading weights from pre-loaded state dict (Ray object store)")
         model.load_state_dict(state_dict)
+    elif weights_path and os.path.exists(weights_path):
+        print(f"Loading weights from {weights_path}")
+        sd = torch.load(weights_path, map_location="cpu", weights_only=True, mmap=True)
+        model.load_state_dict(sd)
 
     # Print model info
     num_params = sum(p.numel() for p in model.parameters())
-    print(f"PeakNet model created: {num_params/1e6:.1f}M parameters")
+    print(f"PeakNet model created: {num_params / 1e6:.1f}M parameters")
     print(f"Backbone: ConvNextV2 {simple_config.backbone_hidden_sizes}")
-    print(f"BiFPN: {simple_config.bifpn_num_blocks} blocks, {simple_config.bifpn_num_features} features")
+    print(
+        f"BiFPN: {simple_config.bifpn_num_blocks} blocks, {simple_config.bifpn_num_features} features"
+    )
     print(f"Input size: {simple_config.image_size}×{simple_config.image_size}")
 
     # Create profiling wrapper
@@ -202,7 +232,9 @@ def create_peaknet_model(
     return wrapper
 
 
-def get_peaknet_shapes(peaknet_config: dict, batch_size: int = 1) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+def get_peaknet_shapes(
+    peaknet_config: dict, batch_size: int = 1
+) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
     """
     Calculate input and output shapes from PeakNet configuration.
 
@@ -222,13 +254,23 @@ def get_peaknet_shapes(peaknet_config: dict, batch_size: int = 1) -> Tuple[Tuple
     # Create simplified configuration from dict
     simple_config = create_peaknet_config_from_dict(model_config)
 
-    input_shape = (batch_size, simple_config.num_channels, simple_config.image_size, simple_config.image_size)
-    output_shape = (batch_size, simple_config.num_classes, simple_config.image_size, simple_config.image_size)
+    input_shape = (
+        batch_size,
+        simple_config.num_channels,
+        simple_config.image_size,
+        simple_config.image_size,
+    )
+    output_shape = (
+        batch_size,
+        simple_config.num_classes,
+        simple_config.image_size,
+        simple_config.image_size,
+    )
 
     return input_shape, output_shape
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     """Demo and testing"""
     if PEAKNET_AVAILABLE:
         print("=== PeakNet Utils Demo ===")
@@ -251,24 +293,28 @@ if __name__ == '__main__':
 
             # Test transfer size estimation
             transfer_info = estimate_transfer_size(sample_yaml_path, batch_size)
-            print(f"\nTransfer size estimation:")
+            print("\nTransfer size estimation:")
             print(f"  Input: {transfer_info['input_size_mb']:.2f} MB")
             print(f"  Output: {transfer_info['output_size_mb']:.2f} MB")
             print(f"  Total: {transfer_info['total_transfer_mb']:.2f} MB")
 
             # Test model creation if CUDA available
             if torch.cuda.is_available():
-                print(f"\nTesting model creation...")
+                print("\nTesting model creation...")
                 try:
                     model = create_peaknet_for_profiling(sample_yaml_path)
-                    print(f"Model created successfully on {next(model.parameters()).device}")
+                    print(
+                        f"Model created successfully on {next(model.parameters()).device}"
+                    )
 
                     # Test forward pass with random data
                     C, H, W = input_shape[1], input_shape[2], input_shape[3]
                     test_input = torch.randn(2, C, H, W).cuda()
                     with torch.no_grad():
                         output = model(test_input)
-                        print(f"Forward pass successful: {test_input.shape} -> {output.shape}")
+                        print(
+                            f"Forward pass successful: {test_input.shape} -> {output.shape}"
+                        )
                 except Exception as e:
                     print(f"Model test failed: {e}")
             else:

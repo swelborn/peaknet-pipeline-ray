@@ -14,16 +14,17 @@ import torch.cuda.nvtx as nvtx
 import time
 import logging
 from typing import List, Dict, Any, Optional, Tuple
-import psutil
 import os
 
 # Import existing pipeline components
-from .peaknet_pipeline import NWayBufferedPipeline, create_peaknet_model, get_numa_info, get_gpu_info
+from .peaknet_pipeline import NWayBufferedPipeline, get_numa_info, get_gpu_info
 from .peaknet_utils import create_autocast_context
 # GPU health validation now handled at system level before Ray initialization
 
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+)
 
 
 class PeakNetPipelineActorBase:
@@ -51,6 +52,7 @@ class PeakNetPipelineActorBase:
         precision_dtype: str = "float32",
         fields: Dict[str, str] = None,
         num_buffers: int = 2,
+        state_dict_ref=None,
     ):
         """
         Initialize the pipeline actor.
@@ -86,17 +88,19 @@ class PeakNetPipelineActorBase:
         else:
             # Ray-native approach: assigned GPU always appears as cuda:0
             self.gpu_id = 0
-            cuda_visible = os.environ.get('CUDA_VISIBLE_DEVICES', 'not set')
-            if cuda_visible != 'not set':
-                physical_gpu = cuda_visible.split(',')[0]
-                logging.info(f"Using Ray-assigned GPU device 0 (physical GPU {physical_gpu})")
+            cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "not set")
+            if cuda_visible != "not set":
+                physical_gpu = cuda_visible.split(",")[0]
+                logging.info(
+                    f"Using Ray-assigned GPU device 0 (physical GPU {physical_gpu})"
+                )
             else:
                 logging.warning("CUDA_VISIBLE_DEVICES not set by Ray - using device 0")
 
         logging.info(f"Actor GPU assignment complete - using CUDA device {self.gpu_id}")
 
         # Verify CUDA_VISIBLE_DEVICES is set correctly
-        cuda_visible = os.environ.get('CUDA_VISIBLE_DEVICES', 'not set')
+        cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "not set")
         logging.info(f"CUDA_VISIBLE_DEVICES: {cuda_visible}")
 
         # CUDA context establishment: Minimal warmup to ensure GPU is accessible
@@ -104,7 +108,7 @@ class PeakNetPipelineActorBase:
             # Simple GPU context establishment
             with torch.cuda.device(self.gpu_id):
                 # Create small tensor to initialize CUDA context
-                warmup_tensor = torch.ones(2, 2, device=f'cuda:{self.gpu_id}')
+                warmup_tensor = torch.ones(2, 2, device=f"cuda:{self.gpu_id}")
                 _ = warmup_tensor + warmup_tensor  # Simple operation
                 torch.cuda.synchronize(self.gpu_id)
                 del warmup_tensor
@@ -134,30 +138,51 @@ class PeakNetPipelineActorBase:
         self.numa_info = get_numa_info()
         self.gpu_info = get_gpu_info(self.gpu_id)
 
-        logging.info(f"Actor GPU: {self.gpu_info.get('name', 'Unknown')} ({self.gpu_info.get('memory_mb', 0):.0f} MB)")
-        logging.info(f"Actor CPU affinity: {self.numa_info.get('cpu_ranges', 'unknown')}")
+        logging.info(
+            f"Actor GPU: {self.gpu_info.get('name', 'Unknown')} ({self.gpu_info.get('memory_mb', 0):.0f} MB)"
+        )
+        logging.info(
+            f"Actor CPU affinity: {self.numa_info.get('cpu_ranges', 'unknown')}"
+        )
 
         # Create PeakNet model or use no-op mode
-        if peaknet_config and peaknet_config.get('model'):
+        if peaknet_config and peaknet_config.get("model"):
             # PeakNet mode: create actual model
             from .peaknet_utils import create_peaknet_model, get_peaknet_shapes
+
+            # Resolve pre-loaded weights from Ray object store if available
+            # NOTE: Ray automatically deserializes ObjectRef arguments passed via .remote(),
+            # so state_dict_ref arrives here already as the OrderedDict — no ray.get() needed.
+            preloaded_state_dict = None
+            if state_dict_ref is not None:
+                logging.info(
+                    "Loading weights from Ray object store (pre-loaded by driver)"
+                )
+                preloaded_state_dict = state_dict_ref
 
             self.peaknet_model = create_peaknet_model(
                 peaknet_config=peaknet_config,
                 weights_path=weights_path,
-                device=f'cuda:{self.gpu_id}'
+                device=f"cuda:{self.gpu_id}",
+                state_dict=preloaded_state_dict,
             )
 
             # Get shapes from configuration
-            model_input_shape, model_output_shape = get_peaknet_shapes(peaknet_config, batch_size=1)
+            model_input_shape, model_output_shape = get_peaknet_shapes(
+                peaknet_config, batch_size=1
+            )
             self.input_shape = model_input_shape[1:]  # Remove batch dimension
             self.output_shape = model_output_shape[1:]  # Remove batch dimension
-            logging.info(f"PeakNet mode: input_shape={self.input_shape}, output_shape={self.output_shape}")
+            logging.info(
+                f"PeakNet mode: input_shape={self.input_shape}, output_shape={self.output_shape}"
+            )
 
             # Apply model compilation if requested
             if compile_mode is not None:
                 try:
-                    self.peaknet_model = torch.compile(self.peaknet_model, mode=compile_mode)
+                    self.peaknet_model = torch.compile(
+                        self.peaknet_model, mode=compile_mode
+                    )
                     logging.info(f"torch.compile enabled (mode={compile_mode})")
                 except Exception as e:
                     logging.warning(f"Model compilation failed: {e}")
@@ -166,10 +191,12 @@ class PeakNetPipelineActorBase:
             self.peaknet_model = None
             self.input_shape = input_shape
             self.output_shape = input_shape
-            logging.info(f"No-op mode: input_shape={self.input_shape}, output_shape={self.output_shape}")
+            logging.info(
+                f"No-op mode: input_shape={self.input_shape}, output_shape={self.output_shape}"
+            )
 
         # Create autocast context for mixed precision inference
-        device_str = f'cuda:{self.gpu_id}'
+        device_str = f"cuda:{self.gpu_id}"
         autocast_context = create_autocast_context(device_str, precision_dtype)
         logging.info(f"Created autocast context: dtype={precision_dtype}")
 
@@ -184,34 +211,41 @@ class PeakNetPipelineActorBase:
             gpu_id=pipeline_gpu_id,
             pin_memory=pin_memory,
             autocast_context=autocast_context,
-            num_buffers=num_buffers
+            num_buffers=num_buffers,
         )
 
-        logging.info(f"Created N-way buffered pipeline with {num_buffers} buffers (concurrency level={num_buffers})")
+        logging.info(
+            f"Created N-way buffered pipeline with {num_buffers} buffers (concurrency level={num_buffers})"
+        )
 
         # Initialize statistics
         self.stats = {
-            'batches_processed': 0,
-            'samples_processed': 0,
-            'total_time': 0.0,
-            'gpu_id': self.gpu_id,
-            'actor_id': f"actor_{self.gpu_id}_{os.getpid()}",
-            'model_config': {
-                'peaknet_config': peaknet_config,
-                'weights_path': weights_path,
-                'input_shape': self.input_shape,
-                'output_shape': self.output_shape
-            }
+            "batches_processed": 0,
+            "samples_processed": 0,
+            "total_time": 0.0,
+            "gpu_id": self.gpu_id,
+            "actor_id": f"actor_{self.gpu_id}_{os.getpid()}",
+            "model_config": {
+                "peaknet_config": peaknet_config,
+                "weights_path": weights_path,
+                "input_shape": self.input_shape,
+                "output_shape": self.output_shape,
+            },
         }
 
         # Model warmup if requested (only when using torch.compile)
-        if warmup_iterations > 0 and self.peaknet_model is not None and compile_mode is not None:
+        if (
+            warmup_iterations > 0
+            and self.peaknet_model is not None
+            and compile_mode is not None
+        ):
             logging.info(f"Running model warmup with {warmup_iterations} iterations...")
             self._run_warmup(warmup_iterations, self.input_shape)
             self.warmup_completed = True
 
-        logging.info(f"PeakNetPipelineActor initialized successfully on GPU {self.gpu_id}")
-
+        logging.info(
+            f"PeakNetPipelineActor initialized successfully on GPU {self.gpu_id}"
+        )
 
     def health_check(self) -> Dict[str, Any]:
         """Perform health check and return status."""
@@ -226,25 +260,21 @@ class PeakNetPipelineActorBase:
 
             # Simple GPU computation test
             with torch.cuda.device(self.gpu_id):
-                test_tensor = torch.randn(100, 100, device=f'cuda:{self.gpu_id}')
+                test_tensor = torch.randn(100, 100, device=f"cuda:{self.gpu_id}")
                 _ = test_tensor.sum()
 
             return {
-                'status': 'healthy',
-                'gpu_id': self.gpu_id,
-                'gpu_memory_total_mb': gpu_memory / (1024 * 1024),
-                'gpu_memory_used_mb': gpu_memory_used / (1024 * 1024),
-                'gpu_memory_cached_mb': gpu_memory_cached / (1024 * 1024),
-                'model_loaded': self.peaknet_model is not None,
-                'pipeline_initialized': self.pipeline is not None
+                "status": "healthy",
+                "gpu_id": self.gpu_id,
+                "gpu_memory_total_mb": gpu_memory / (1024 * 1024),
+                "gpu_memory_used_mb": gpu_memory_used / (1024 * 1024),
+                "gpu_memory_cached_mb": gpu_memory_cached / (1024 * 1024),
+                "model_loaded": self.peaknet_model is not None,
+                "pipeline_initialized": self.pipeline is not None,
             }
 
         except Exception as e:
-            return {
-                'status': 'unhealthy',
-                'error': str(e),
-                'gpu_id': self.gpu_id
-            }
+            return {"status": "unhealthy", "error": str(e), "gpu_id": self.gpu_id}
 
     def process_from_queue(
         self,
@@ -253,7 +283,7 @@ class PeakNetPipelineActorBase:
         q2_manager=None,
         coordinator=None,
         max_empty_polls: int = 10,
-        poll_timeout: float = 0.01
+        poll_timeout: float = 0.01,
     ) -> Dict[str, Any]:
         """
         TRUE STREAMING: Process data continuously from queue without batch accumulation.
@@ -275,10 +305,12 @@ class PeakNetPipelineActorBase:
         """
         with nvtx.range(f"ray_actor_stream_processing_gpu_{self.gpu_id}"):
             logging.info(f"Actor {self.gpu_id}: Starting streaming from queue")
-            logging.info(f"Actor {self.gpu_id}: q1_manager type={type(q1_manager).__name__}, "
-                        f"shards={getattr(q1_manager, 'num_shards', 'N/A')}, "
-                        f"shard_actors={len(getattr(q1_manager, 'shard_actors', []))}, "
-                        f"poll_timeout={poll_timeout}, max_empty_polls={max_empty_polls}")
+            logging.info(
+                f"Actor {self.gpu_id}: q1_manager type={type(q1_manager).__name__}, "
+                f"shards={getattr(q1_manager, 'num_shards', 'N/A')}, "
+                f"shard_actors={len(getattr(q1_manager, 'shard_actors', []))}, "
+                f"poll_timeout={poll_timeout}, max_empty_polls={max_empty_polls}"
+            )
 
             processed_count = 0
             consecutive_empty_polls = 0
@@ -291,11 +323,19 @@ class PeakNetPipelineActorBase:
                 batch_data = q1_manager.get(timeout=poll_timeout)
 
                 if not _debug_logged and batch_data is not None:
-                    logging.info(f"Actor {self.gpu_id}: First batch received! type={type(batch_data).__name__}")
+                    logging.info(
+                        f"Actor {self.gpu_id}: First batch received! type={type(batch_data).__name__}"
+                    )
                     _debug_logged = True
-                elif not _debug_logged and consecutive_empty_polls > 0 and consecutive_empty_polls % 1000 == 0:
+                elif (
+                    not _debug_logged
+                    and consecutive_empty_polls > 0
+                    and consecutive_empty_polls % 1000 == 0
+                ):
                     # Log every 1000 empty polls to show the actor is alive
-                    logging.info(f"Actor {self.gpu_id}: Still polling Q1 (empty_polls={consecutive_empty_polls})")
+                    logging.info(
+                        f"Actor {self.gpu_id}: Still polling Q1 (empty_polls={consecutive_empty_polls})"
+                    )
 
                 if batch_data is None:
                     # Queue is empty
@@ -304,17 +344,27 @@ class PeakNetPipelineActorBase:
                     # Only check coordinator after multiple empty polls to avoid overhead
                     if consecutive_empty_polls >= max_empty_polls:
                         if coordinator is not None:
-                            should_stop = ray.get(coordinator.should_actor_shutdown.remote(queue_empty=True))
+                            should_stop = ray.get(
+                                coordinator.should_actor_shutdown.remote(
+                                    queue_empty=True
+                                )
+                            )
                             if should_stop:
-                                logging.info(f"Actor {self.gpu_id}: Coordinator confirms shutdown")
+                                logging.info(
+                                    f"Actor {self.gpu_id}: Coordinator confirms shutdown"
+                                )
                                 break
                         else:
                             # No coordinator - if we've seen data before and now empty, we're done
                             if processed_count > 0:
-                                logging.info(f"Actor {self.gpu_id}: No coordinator, processed {processed_count} batches, queue empty - shutting down")
+                                logging.info(
+                                    f"Actor {self.gpu_id}: No coordinator, processed {processed_count} batches, queue empty - shutting down"
+                                )
                                 break
 
-                        consecutive_empty_polls = 0  # Reset counter after coordinator check
+                        consecutive_empty_polls = (
+                            0  # Reset counter after coordinator check
+                        )
                     continue
 
                 # Reset empty poll counter on successful get
@@ -328,25 +378,34 @@ class PeakNetPipelineActorBase:
                 # Initialize metadata variables (will be populated based on data source)
                 preprocessing_metadata = None
                 original_image_ref = None
+                original_image = None
 
                 # Extract data from different sources
-                if hasattr(batch_data, 'tensor_refs'):
+                if hasattr(batch_data, "tensor_refs"):
                     # ParsedSocketData - tensors already parsed in producer, dereference ObjectRefs
                     cpu_tensors = ray.get(batch_data.tensor_refs)
 
                     # NEW: Extract preprocessing metadata for Q2->W reconstruction
-                    preprocessing_metadata = getattr(batch_data, 'preprocessing_metadata', None)
+                    preprocessing_metadata = getattr(
+                        batch_data, "preprocessing_metadata", None
+                    )
 
                     # NEW: Store preprocessed detector image for CXI writer
                     # Reconstruct batch from individual tensor_refs
                     import numpy as np
+
                     batch_array = np.stack([t.numpy() for t in cpu_tensors])
+                    # Keep both: ObjectRef for zero-copy Q2 access while the actor is alive,
+                    # and the raw array as a fallback for when the actor has already exited.
                     original_image_ref = ray.put(batch_array)
-                elif hasattr(batch_data, 'get_torch_tensor'):
+                    original_image = batch_array
+                elif hasattr(batch_data, "get_torch_tensor"):
                     # PipelineInput object - get as individual tensors
-                    batch_tensor = batch_data.get_torch_tensor(device='cpu')
+                    batch_tensor = batch_data.get_torch_tensor(device="cpu")
                     # Convert to list of individual tensors for pipeline compatibility
-                    cpu_tensors = [batch_tensor[i] for i in range(batch_tensor.shape[0])]
+                    cpu_tensors = [
+                        batch_tensor[i] for i in range(batch_tensor.shape[0])
+                    ]
                 elif isinstance(batch_data, list):
                     # Check if list contains tensors or ObjectRefs
                     if len(batch_data) > 0 and isinstance(batch_data[0], torch.Tensor):
@@ -373,28 +432,33 @@ class PeakNetPipelineActorBase:
                         cpu_batch=cpu_tensors,
                         batch_idx=processed_count,
                         current_batch_size=actual_batch_size,
-                        nvtx_prefix=f"stream_actor_{self.gpu_id}"
+                        nvtx_prefix=f"stream_actor_{self.gpu_id}",
                     )
 
                 # Store current batch metadata in circular buffer BEFORE handling output
                 # (will be retrieved (N-1) iterations later)
                 metadata_idx = processed_count % self.num_buffers
                 self.metadata_buffer[metadata_idx] = {
-                    'input': batch_data if hasattr(batch_data, 'metadata') else None,
-                    'batch_size': actual_batch_size,
-                    'start_time': time.time(),
-                    'original_image_ref': original_image_ref,
-                    'preprocessing_metadata': preprocessing_metadata
+                    "input": batch_data if hasattr(batch_data, "metadata") else None,
+                    "batch_size": actual_batch_size,
+                    "start_time": time.time(),
+                    "original_image_ref": original_image_ref,
+                    "original_image": original_image,
+                    "preprocessing_metadata": preprocessing_metadata,
                 }
 
                 # Handle output from (N-1) iterations ago
                 # Only start after pipeline has filled (processed >= N-1 batches)
                 if processed_count >= self.num_buffers - 1 and q2_manager is not None:
                     # Calculate which buffer to read from (N-1 iterations old)
-                    output_idx = (self.pipeline.current_idx - (self.num_buffers - 1)) % self.num_buffers
+                    output_idx = (
+                        self.pipeline.current_idx - (self.num_buffers - 1)
+                    ) % self.num_buffers
 
                     # Retrieve metadata for the batch we're outputting
-                    output_metadata_idx = (processed_count - (self.num_buffers - 1)) % self.num_buffers
+                    output_metadata_idx = (
+                        processed_count - (self.num_buffers - 1)
+                    ) % self.num_buffers
                     output_data = self.metadata_buffer[output_metadata_idx]
 
                     # CRITICAL: Synchronize on D2H event for this specific buffer
@@ -404,39 +468,62 @@ class PeakNetPipelineActorBase:
 
                     # Now safe to read output buffer (D2H complete)
                     with nvtx.range(f"clone_buffer_{output_idx}"):
-                        output_tensor = self.pipeline.cpu_output_buffers[output_idx][:output_data['batch_size']].clone()
+                        output_tensor = self.pipeline.cpu_output_buffers[output_idx][
+                            : output_data["batch_size"]
+                        ].clone()
 
                     # Package and send to Q2 (CPU-bound work, overlaps with GPU work on current buffer)
                     with nvtx.range(f"package_output_{output_idx}"):
-                        if output_data['input'] is not None and hasattr(output_data['input'], 'metadata'):
+                        if output_data["input"] is not None and hasattr(
+                            output_data["input"], "metadata"
+                        ):
                             from ..config.data_structures import PipelineOutput
+
                             output_batch = PipelineOutput.from_input_and_predictions(
-                                pipeline_input=output_data['input'],
+                                pipeline_input=output_data["input"],
                                 predictions=output_tensor,
-                                start_time=output_data['start_time'],
-                                original_image_ref=output_data.get('original_image_ref'),
-                                preprocessing_metadata=output_data.get('preprocessing_metadata')
+                                start_time=output_data["start_time"],
+                                original_image_ref=output_data.get(
+                                    "original_image_ref"
+                                ),
+                                preprocessing_metadata=output_data.get(
+                                    "preprocessing_metadata"
+                                ),
+                            )
+                            output_batch.original_image = output_data.get(
+                                "original_image"
                             )
                             q2_manager.put(output_batch)
 
-                    logging.debug(f"Actor {self.gpu_id}: Delivered output from buffer {output_idx} (batch {processed_count - (self.num_buffers - 1)}) to Q2")
+                    logging.debug(
+                        f"Actor {self.gpu_id}: Delivered output from buffer {output_idx} (batch {processed_count - (self.num_buffers - 1)}) to Q2"
+                    )
 
                 processed_count += 1
 
                 # Update statistics
-                self.stats['batches_processed'] += 1
-                self.stats['samples_processed'] += actual_batch_size
+                self.stats["batches_processed"] += 1
+                self.stats["samples_processed"] += actual_batch_size
 
                 # Periodic logging
                 if processed_count % 50 == 0:
                     elapsed = time.time() - start_time
-                    rate = self.stats['samples_processed'] / elapsed if elapsed > 0 else 0
-                    logging.info(f"Actor {self.gpu_id}: Processed {processed_count} batches, {rate:.1f} samples/s")
+                    rate = (
+                        self.stats["samples_processed"] / elapsed if elapsed > 0 else 0
+                    )
+                    logging.info(
+                        f"Actor {self.gpu_id}: Processed {processed_count} batches, {rate:.1f} samples/s"
+                    )
 
                 # OPTIONAL: Periodic sync for memory management (NOT per batch!)
                 # This is optional and should be infrequent to maintain performance
-                if memory_sync_interval > 0 and processed_count % memory_sync_interval == 0:
-                    logging.debug(f"Actor {self.gpu_id}: Periodic memory sync at batch {processed_count}")
+                if (
+                    memory_sync_interval > 0
+                    and processed_count % memory_sync_interval == 0
+                ):
+                    logging.debug(
+                        f"Actor {self.gpu_id}: Periodic memory sync at batch {processed_count}"
+                    )
                     self.pipeline.wait_for_completion()
 
             # FINAL synchronization - wait for all pending operations to complete
@@ -447,39 +534,68 @@ class PeakNetPipelineActorBase:
                 # Handle remaining (N-1) outputs still in flight
                 # These are the last (num_buffers - 1) batches that were processed but not yet output
                 if q2_manager is not None:
-                    logging.info(f"Actor {self.gpu_id}: Draining pipeline - handling final {self.num_buffers - 1} outputs")
+                    logging.info(
+                        f"Actor {self.gpu_id}: Draining pipeline - handling final {self.num_buffers - 1} outputs"
+                    )
 
                     for i in range(1, self.num_buffers):
-                        # Calculate which batch we're outputting
-                        remaining_batch_idx = processed_count - (self.num_buffers - 1) + i
+                        # Calculate which batch we're outputting.
+                        # Fix: use `- self.num_buffers` not `- (self.num_buffers - 1)` so that
+                        # the last processed batch (index = processed_count - 1) is included.
+                        remaining_batch_idx = processed_count - self.num_buffers + i
 
                         # Check if this batch exists (might have fewer than N batches processed)
-                        if remaining_batch_idx >= 0 and remaining_batch_idx < processed_count:
+                        if (
+                            remaining_batch_idx >= 0
+                            and remaining_batch_idx < processed_count
+                        ):
                             # Calculate buffer index for this remaining output
-                            output_idx = (self.pipeline.current_idx - (self.num_buffers - 1 - i)) % self.num_buffers
+                            output_idx = (
+                                self.pipeline.current_idx - (self.num_buffers - 1 - i)
+                            ) % self.num_buffers
                             metadata_idx = remaining_batch_idx % self.num_buffers
                             output_data = self.metadata_buffer[metadata_idx]
 
                             if output_data is not None:
                                 # Sync and handle output
                                 with nvtx.range(f"final_sync_buffer_{output_idx}"):
-                                    self.pipeline.d2h_done_event[output_idx].synchronize()
+                                    self.pipeline.d2h_done_event[
+                                        output_idx
+                                    ].synchronize()
 
                                 with nvtx.range(f"final_clone_buffer_{output_idx}"):
-                                    output_tensor = self.pipeline.cpu_output_buffers[output_idx][:output_data['batch_size']].clone()
+                                    output_tensor = self.pipeline.cpu_output_buffers[
+                                        output_idx
+                                    ][: output_data["batch_size"]].clone()
 
                                 with nvtx.range(f"final_package_output_{output_idx}"):
-                                    if output_data['input'] is not None and hasattr(output_data['input'], 'metadata'):
-                                        from ..config.data_structures import PipelineOutput
-                                        final_output = PipelineOutput.from_input_and_predictions(
-                                            pipeline_input=output_data['input'],
-                                            predictions=output_tensor,
-                                            start_time=output_data['start_time'],
-                                            original_image_ref=output_data.get('original_image_ref'),
-                                            preprocessing_metadata=output_data.get('preprocessing_metadata')
+                                    if output_data["input"] is not None and hasattr(
+                                        output_data["input"], "metadata"
+                                    ):
+                                        from ..config.data_structures import (
+                                            PipelineOutput,
+                                        )
+
+                                        final_output = (
+                                            PipelineOutput.from_input_and_predictions(
+                                                pipeline_input=output_data["input"],
+                                                predictions=output_tensor,
+                                                start_time=output_data["start_time"],
+                                                original_image_ref=output_data.get(
+                                                    "original_image_ref"
+                                                ),
+                                                preprocessing_metadata=output_data.get(
+                                                    "preprocessing_metadata"
+                                                ),
+                                            )
+                                        )
+                                        final_output.original_image = output_data.get(
+                                            "original_image"
                                         )
                                         q2_manager.put(final_output)
-                                        logging.debug(f"Actor {self.gpu_id}: Delivered final output from buffer {output_idx} (batch {remaining_batch_idx}) to Q2")
+                                        logging.debug(
+                                            f"Actor {self.gpu_id}: Delivered final output from buffer {output_idx} (batch {remaining_batch_idx}) to Q2"
+                                        )
 
             # Register with coordinator that this actor is done
             if coordinator is not None:
@@ -489,12 +605,14 @@ class PeakNetPipelineActorBase:
             total_time = time.time() - start_time
 
             result = {
-                'actor_id': self.gpu_id,
-                'batches_processed': processed_count,
-                'total_samples': self.stats['samples_processed'],
-                'processing_time': total_time,
-                'average_throughput': self.stats['samples_processed'] / total_time if total_time > 0 else 0,
-                'success': True
+                "actor_id": self.gpu_id,
+                "batches_processed": processed_count,
+                "total_samples": self.stats["samples_processed"],
+                "processing_time": total_time,
+                "average_throughput": self.stats["samples_processed"] / total_time
+                if total_time > 0
+                else 0,
+                "success": True,
             }
 
             logging.info(
@@ -505,7 +623,9 @@ class PeakNetPipelineActorBase:
 
             return result
 
-    def _run_warmup(self, warmup_iterations: int, input_shape: Tuple[int, int, int]) -> None:
+    def _run_warmup(
+        self, warmup_iterations: int, input_shape: Tuple[int, int, int]
+    ) -> None:
         """Run model warmup with synthetic data.
 
         Args:
@@ -516,10 +636,14 @@ class PeakNetPipelineActorBase:
             import torch
 
             # Generate synthetic warmup data using provided shape
-            warmup_tensor = torch.randn(self.batch_size, *input_shape, dtype=torch.float32)
+            warmup_tensor = torch.randn(
+                self.batch_size, *input_shape, dtype=torch.float32
+            )
             warmup_tensors = [warmup_tensor[i] for i in range(self.batch_size)]
 
-            logging.info(f"Warmup: Processing {warmup_iterations} iterations of batch size {self.batch_size}")
+            logging.info(
+                f"Warmup: Processing {warmup_iterations} iterations of batch size {self.batch_size}"
+            )
 
             for batch_idx in range(warmup_iterations):
                 # Process batch through pipeline (similar to regular processing)
@@ -530,7 +654,7 @@ class PeakNetPipelineActorBase:
                     cpu_batch=warmup_tensors,
                     batch_idx=batch_idx,
                     current_batch_size=self.batch_size,
-                    nvtx_prefix=f"warmup_actor_{self.gpu_id}"
+                    nvtx_prefix=f"warmup_actor_{self.gpu_id}",
                 )
 
             # Final synchronization to ensure all warmup work completes
@@ -547,7 +671,9 @@ class PeakNetPipelineActorBase:
             # Step 3: Clear CUDA cache to prevent memory fragmentation
             torch.cuda.empty_cache()
 
-            logging.info(f"Warmup completed: {warmup_iterations} iterations processed, device synchronized")
+            logging.info(
+                f"Warmup completed: {warmup_iterations} iterations processed, device synchronized"
+            )
 
         except Exception as e:
             logging.warning(f"Warmup failed: {e}, continuing without warmup")
@@ -570,7 +696,7 @@ class PeakNetPipelineActorBase:
             start_time = time.time()
 
             # Complete any pending pipeline work
-            if hasattr(self, 'pipeline') and self.pipeline is not None:
+            if hasattr(self, "pipeline") and self.pipeline is not None:
                 with nvtx.range(f"actor_shutdown_sync_gpu_{self.gpu_id}"):
                     logging.info(f"Actor {self.gpu_id}: Synchronizing pipeline...")
                     self.pipeline.wait_for_completion()
@@ -579,10 +705,14 @@ class PeakNetPipelineActorBase:
                     with torch.cuda.device(self.gpu_id):
                         torch.cuda.synchronize(self.gpu_id)
 
-                    logging.info(f"Actor {self.gpu_id}: Pipeline synchronization completed")
+                    logging.info(
+                        f"Actor {self.gpu_id}: Pipeline synchronization completed"
+                    )
 
             # Give nsys profiling time to flush data (important for profile data integrity)
-            if hasattr(self, '_is_profiling_enabled') or 'nsight' in os.environ.get('RAY_RUNTIME_ENV', ''):
+            if hasattr(self, "_is_profiling_enabled") or "nsight" in os.environ.get(
+                "RAY_RUNTIME_ENV", ""
+            ):
                 logging.info(f"Actor {self.gpu_id}: Flushing profiling data...")
                 time.sleep(0.5)  # Allow profiling data to flush
 
@@ -599,10 +729,10 @@ class PeakNetPipelineActorBase:
             ray.actor.exit_actor()
 
             return {
-                'success': True,
-                'gpu_id': self.gpu_id,
-                'shutdown_time': shutdown_time,
-                'final_stats': final_stats
+                "success": True,
+                "gpu_id": self.gpu_id,
+                "shutdown_time": shutdown_time,
+                "final_stats": final_stats,
             }
 
         except Exception as e:
@@ -615,29 +745,31 @@ class PeakNetPipelineActorBase:
             except:
                 pass
 
-            return {
-                'success': False,
-                'gpu_id': self.gpu_id,
-                'error': str(e)
-            }
-
+            return {"success": False, "gpu_id": self.gpu_id, "error": str(e)}
 
 
 # Create Ray actor classes from the base
 @ray.remote(num_gpus=1)
 class PeakNetPipelineActor(PeakNetPipelineActorBase):
     """Ray actor for PeakNet pipeline processing without profiling."""
+
     pass
 
 
-@ray.remote(num_gpus=1, runtime_env={"nsight": {
-    "t": "cuda,cudnn,cublas,nvtx,osrt",
-    "cuda-graph-trace": "node",
-    "cuda-memory-usage": "true",
-    "stop-on-exit": "true",
-}})
+@ray.remote(
+    num_gpus=1,
+    runtime_env={
+        "nsight": {
+            "t": "cuda,cudnn,cublas,nvtx,osrt",
+            "cuda-graph-trace": "node",
+            "cuda-memory-usage": "true",
+            "stop-on-exit": "true",
+        }
+    },
+)
 class PeakNetPipelineActorWithProfiling(PeakNetPipelineActorBase):
     """Ray actor with enhanced nsys profiling for CUDA graphs."""
+
     pass
 
 
@@ -645,7 +777,7 @@ def create_pipeline_actors(
     num_actors: int,
     enable_profiling: bool = False,
     validate_gpus: bool = True,
-    **pipeline_kwargs
+    **pipeline_kwargs,
 ) -> List[ray.actor.ActorHandle]:
     """
     Create multiple PeakNet pipeline actors with optional GPU health validation.
@@ -659,32 +791,60 @@ def create_pipeline_actors(
     Returns:
         List of Ray actor handles
     """
-    logging.info(f"Creating {num_actors} PeakNet pipeline actors (profiling={'enabled' if enable_profiling else 'disabled'})")
+    logging.info(
+        f"Creating {num_actors} PeakNet pipeline actors (profiling={'enabled' if enable_profiling else 'disabled'})"
+    )
 
     # GPU validation is now handled at system level before Ray initialization
     # All GPUs Ray sees are guaranteed healthy
 
+    # Pre-load weights once into Ray's object store so all actors share a single disk read.
+    # Each actor then calls ray.get(state_dict_ref) which reads from shared plasma memory
+    # instead of hitting disk independently.
+    state_dict_ref = None
+    weights_path = pipeline_kwargs.get("weights_path")
+    if weights_path and os.path.exists(weights_path):
+        logging.info(
+            f"Pre-loading weights from {weights_path} into Ray object store "
+            f"(1 disk read shared across {num_actors} actors)..."
+        )
+        t0 = time.time()
+        _state_dict = torch.load(
+            weights_path, map_location="cpu", weights_only=True, mmap=True
+        )
+        state_dict_ref = ray.put(_state_dict)
+        del _state_dict
+        logging.info(f"Weights loaded into Ray object store in {time.time() - t0:.1f}s")
+
     # Pass CUDA_VISIBLE_DEVICES to actors so they respect user's GPU selection
-    cuda_visible = os.environ.get('CUDA_VISIBLE_DEVICES', '')
+    cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     actor_runtime_env = {}
     if cuda_visible:
-        actor_runtime_env['env_vars'] = {'CUDA_VISIBLE_DEVICES': cuda_visible}
+        actor_runtime_env["env_vars"] = {"CUDA_VISIBLE_DEVICES": cuda_visible}
         logging.info(f"Passing CUDA_VISIBLE_DEVICES={cuda_visible} to actors")
 
     # Choose actor class based on profiling preference
-    actor_class = PeakNetPipelineActorWithProfiling if enable_profiling else PeakNetPipelineActor
+    actor_class = (
+        PeakNetPipelineActorWithProfiling if enable_profiling else PeakNetPipelineActor
+    )
 
     actors = []
     for i in range(num_actors):
         try:
+            actor_kwargs = dict(pipeline_kwargs)
+            if state_dict_ref is not None:
+                actor_kwargs["state_dict_ref"] = state_dict_ref
+
             if actor_runtime_env:
-                actor = actor_class.options(runtime_env=actor_runtime_env).remote(**pipeline_kwargs)
+                actor = actor_class.options(runtime_env=actor_runtime_env).remote(
+                    **actor_kwargs
+                )
             else:
-                actor = actor_class.remote(**pipeline_kwargs)
+                actor = actor_class.remote(**actor_kwargs)
             actors.append(actor)
-            logging.info(f"Created actor {i+1}/{num_actors}")
+            logging.info(f"Created actor {i + 1}/{num_actors}")
         except Exception as e:
-            logging.error(f"Failed to create actor {i+1}/{num_actors}: {e}")
+            logging.error(f"Failed to create actor {i + 1}/{num_actors}: {e}")
             # Continue trying to create remaining actors
 
     if len(actors) == 0:
@@ -693,6 +853,19 @@ def create_pipeline_actors(
         logging.warning(f"Only created {len(actors)}/{num_actors} requested actors")
 
     logging.info(f"Successfully created {len(actors)} pipeline actors")
+
+    # Wait for all actor __init__ methods to complete, then release our reference to the
+    # state dict in the plasma store.  Ray tracks actor-argument references, so the object
+    # stays alive until every __init__ finishes; deleting here just removes the driver's
+    # handle so the ~2.5 GB can be reclaimed as soon as the last actor is done loading.
+    if state_dict_ref is not None:
+        init_futures = [actor.health_check.remote() for actor in actors]
+        ray.get(init_futures)
+        del state_dict_ref
+        logging.info(
+            "Weights freed from Ray object store (all actors finished loading)"
+        )
+
     return actors
 
 
@@ -708,7 +881,7 @@ def test_pipeline_actor():
         input_shape=(1, 512, 512),
         batch_size=4,
         peaknet_config=None,  # No-op mode for testing
-        deterministic=True
+        deterministic=True,
     )
 
     # Test health check

@@ -182,12 +182,21 @@ class SocketProducer:
         """Receive raw bytes from socket (minimal processing).
 
         Polls with 10s intervals for diagnostic logging, giving up after
-        config.socket_timeout total seconds (honoured via deadline check).
+        config.socket_timeout total seconds for the first packet, or
+        config.inter_batch_timeout seconds between subsequent packets.
 
         Returns:
             Raw bytes data or None if timed out / error
         """
-        deadline = time.time() + self.config.socket_timeout
+        # Use inter_batch_timeout once data has started flowing; this allows
+        # the producer to register completion quickly after the last batch
+        # rather than waiting for the full socket_timeout.
+        timeout = (
+            self.config.inter_batch_timeout
+            if self.stats.packets_received > 0
+            else self.config.socket_timeout
+        )
+        deadline = time.time() + timeout
         while True:
             try:
                 raw_bytes = self.socket.recv()
@@ -206,7 +215,7 @@ class SocketProducer:
                 # RCVTIMEO (10s) expired — check overall deadline before retrying
                 if time.time() >= deadline:
                     logging.info(
-                        f"Producer {self.producer_id}: No data after {self.config.socket_timeout:.0f}s "
+                        f"Producer {self.producer_id}: No data after {timeout:.0f}s "
                         f"on {self.socket_address} — stopping"
                     )
                     return None
