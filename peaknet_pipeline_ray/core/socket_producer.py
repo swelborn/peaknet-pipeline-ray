@@ -31,6 +31,7 @@ class RawSocketData:
 
     Legacy: No longer used (producer-side parsing only).
     """
+
     raw_bytes_ref: ray.ObjectRef  # ObjectRef to raw bytes
     timestamp: float
     producer_id: int
@@ -40,9 +41,9 @@ class RawSocketData:
     def metadata(self) -> Dict[str, Any]:
         """Return metadata dict for Q2 output queue compatibility."""
         return {
-            'timestamp': self.timestamp,
-            'producer_id': self.producer_id,
-            'batch_id': self.batch_id
+            "timestamp": self.timestamp,
+            "producer_id": self.producer_id,
+            "batch_id": self.batch_id,
         }
 
 
@@ -52,13 +53,16 @@ class ParsedSocketData:
 
     Stores parsed tensors as ObjectRefs for queue-based streaming.
     """
+
     tensor_refs: List[ray.ObjectRef]  # List of ObjectRefs to individual tensors
     timestamp: float
     producer_id: int
     batch_id: str
 
     # NEW: Physics metadata from socket (per-event data)
-    physics_metadata: Optional[Dict[str, Any]] = None  # e.g., {'timestamp': array(8,), 'photon_wavelength': array(8,)}
+    physics_metadata: Optional[Dict[str, Any]] = (
+        None  # e.g., {'timestamp': array(8,), 'photon_wavelength': array(8,)}
+    )
 
     # NEW: Preprocessing metadata for Q2→W detector image reconstruction
     preprocessing_metadata: Optional[PreprocessingMetadata] = None
@@ -71,9 +75,9 @@ class ParsedSocketData:
     def metadata(self) -> Dict[str, Any]:
         """Return metadata dict for Q2 output queue compatibility."""
         metadata = {
-            'timestamp': self.timestamp,
-            'producer_id': self.producer_id,
-            'batch_id': self.batch_id
+            "timestamp": self.timestamp,
+            "producer_id": self.producer_id,
+            "batch_id": self.batch_id,
         }
         # Add physics metadata if available
         if self.physics_metadata:
@@ -84,6 +88,7 @@ class ParsedSocketData:
 @dataclass
 class SocketProducerStats:
     """Minimal statistics for socket producer."""
+
     packets_received: int = 0
     bytes_received: int = 0
     batches_generated: int = 0
@@ -107,7 +112,7 @@ class SocketProducer:
         producer_id: int,
         config: DataSourceConfig,
         socket_address: str,
-        deterministic: bool = False
+        deterministic: bool = False,
     ):
         """Initialize socket producer.
 
@@ -148,47 +153,70 @@ class SocketProducer:
             self.socket = self._zmq_context.socket(zmq.PULL)
             # Set recv timeout so we can log diagnostic messages while waiting
             self.socket.setsockopt(zmq.RCVTIMEO, 10000)  # 10s timeout for diagnostics
+            # Limit ZMQ receive buffer to 2 messages so that when queue.put()
+            # blocks (Q1 full), backpressure propagates back through ZMQ to
+            # lclstreamer PUSH sockets instead of buffering hundreds of 32 MB
+            # messages in the SocketProducer process (~64 GB per node at default HWM=1000).
+            self.socket.setsockopt(zmq.RCVHWM, 2)
 
             # Bind on 0.0.0.0 (all interfaces) so remote PUSH sockets can reach us
             from urllib.parse import urlparse
+
             parsed = urlparse(self.socket_address)
             bind_address = f"tcp://0.0.0.0:{parsed.port}"
             self.socket.bind(bind_address)
 
-            logging.info(f"Producer {self.producer_id}: Listening on {bind_address} (advertised as {self.socket_address})")
+            logging.info(
+                f"Producer {self.producer_id}: Listening on {bind_address} (advertised as {self.socket_address})"
+            )
             return True
 
         except zmq.ZMQError as e:
             self.stats.connection_retries += 1
-            logging.error(f"Producer {self.producer_id}: Failed to bind {self.socket_address}: {e}")
+            logging.error(
+                f"Producer {self.producer_id}: Failed to bind {self.socket_address}: {e}"
+            )
             return False
 
     def _receive_raw_bytes(self) -> Optional[bytes]:
         """Receive raw bytes from socket (minimal processing).
 
+        Polls with 10s intervals for diagnostic logging, giving up after
+        config.socket_timeout total seconds (honoured via deadline check).
+
         Returns:
-            Raw bytes data or None if error
+            Raw bytes data or None if timed out / error
         """
-        try:
-            # Block until data arrives (with RCVTIMEO timeout for diagnostics)
-            raw_bytes = self.socket.recv()
+        deadline = time.time() + self.config.socket_timeout
+        while True:
+            try:
+                raw_bytes = self.socket.recv()
 
-            self.stats.packets_received += 1
-            self.stats.bytes_received += len(raw_bytes)
+                self.stats.packets_received += 1
+                self.stats.bytes_received += len(raw_bytes)
 
-            if self.stats.packets_received == 1:
-                logging.info(f"Producer {self.producer_id}: First packet received! ({len(raw_bytes)} bytes)")
+                if self.stats.packets_received == 1:
+                    logging.info(
+                        f"Producer {self.producer_id}: First packet received! ({len(raw_bytes)} bytes)"
+                    )
 
-            return raw_bytes
+                return raw_bytes
 
-        except zmq.Again:
-            # RCVTIMEO expired — no data yet, log and retry
-            logging.info(f"Producer {self.producer_id}: Waiting for data on {self.socket_address} (no data after 10s)")
-            return self._receive_raw_bytes()  # Retry
+            except zmq.Again:
+                # RCVTIMEO (10s) expired — check overall deadline before retrying
+                if time.time() >= deadline:
+                    logging.info(
+                        f"Producer {self.producer_id}: No data after {self.config.socket_timeout:.0f}s "
+                        f"on {self.socket_address} — stopping"
+                    )
+                    return None
+                logging.info(
+                    f"Producer {self.producer_id}: Waiting for data on {self.socket_address} (no data after 10s)"
+                )
 
-        except zmq.ZMQError as e:
-            logging.error(f"Producer {self.producer_id}: Socket receive error: {e}")
-            return None
+            except zmq.ZMQError as e:
+                logging.error(f"Producer {self.producer_id}: Socket receive error: {e}")
+                return None
 
     def _parse_raw_bytes(self, raw_bytes: bytes) -> ParsedSocketData:
         """
@@ -216,35 +244,44 @@ class SocketProducer:
             t0 = time.time()
             arrays = np.load(BytesIO(raw_bytes))
             t1 = time.time()
-            logging.info(f"Producer {self.producer_id}: np.load took {t1-t0:.2f}s, keys={arrays.files}")
+            logging.info(
+                f"Producer {self.producer_id}: np.load took {t1 - t0:.2f}s, keys={arrays.files}"
+            )
 
             # Extract detector data using field mapping
             detector_data_key = self.fields.get("detector_data", "data")
 
             if detector_data_key not in arrays.files:
-                raise ValueError(f"Detector data key '{detector_data_key}' not found in .npz. Available keys: {arrays.files}")
+                raise ValueError(
+                    f"Detector data key '{detector_data_key}' not found in .npz. Available keys: {arrays.files}"
+                )
 
             detector_data = arrays[detector_data_key]
-            logging.info(f"Producer {self.producer_id}: detector_data shape={detector_data.shape}, dtype={detector_data.dtype}")
+            logging.info(
+                f"Producer {self.producer_id}: detector_data shape={detector_data.shape}, dtype={detector_data.dtype}"
+            )
 
             # Extract physics metadata (timestamp, photon_wavelength)
             physics_metadata = {}
-            for key in ['timestamp', 'photon_wavelength']:
+            for key in ["timestamp", "photon_wavelength"]:
                 field_key = self.fields.get(key, key)
                 if field_key in arrays.files:
                     physics_metadata[key] = arrays[field_key]
 
             # Extract original shape metadata for detector image reconstruction
             preprocessing_metadata = None
-            original_shape_key = self.fields.get("detector_data_original_shape", "detector_data_original_shape")
+            original_shape_key = self.fields.get(
+                "detector_data_original_shape", "detector_data_original_shape"
+            )
             if original_shape_key in arrays.files:
-                original_shape_array = arrays[original_shape_key]  # [B, C, H_orig, W_orig]
+                original_shape_array = arrays[
+                    original_shape_key
+                ]  # [B, C, H_orig, W_orig]
                 original_shape = tuple(original_shape_array)
                 preprocessed_shape = detector_data.shape  # (B*C, 1, H, W)
 
                 preprocessing_metadata = PreprocessingMetadata(
-                    original_shape=original_shape,
-                    preprocessed_shape=preprocessed_shape
+                    original_shape=original_shape, preprocessed_shape=preprocessed_shape
                 )
 
             arrays.close()
@@ -255,15 +292,19 @@ class SocketProducer:
 
             # Expect preprocessed data in (B, C, H, W) format
             if len(detector_data.shape) != 4:
-                raise ValueError(f"Unexpected detector data shape: {detector_data.shape}. Expected (B, C, H, W) format from preprocessed producer")
+                raise ValueError(
+                    f"Unexpected detector data shape: {detector_data.shape}. Expected (B, C, H, W) format from preprocessed producer"
+                )
 
             # Extract individual (C, H, W) samples from (B, C, H, W) batch
             t2 = time.time()
-            cpu_tensors = [torch.from_numpy(detector_data[i].astype(np.float32))
-                         for i in range(detector_data.shape[0])]
+            cpu_tensors = [
+                torch.from_numpy(detector_data[i].astype(np.float32))
+                for i in range(detector_data.shape[0])
+            ]
             t3 = time.time()
             logging.info(
-                f"Producer {self.producer_id}: tensor conversion took {t3-t2:.2f}s -> {len(cpu_tensors)} tensors, "
+                f"Producer {self.producer_id}: tensor conversion took {t3 - t2:.2f}s -> {len(cpu_tensors)} tensors, "
                 f"each shape {cpu_tensors[0].shape if cpu_tensors else 'empty'}"
             )
 
@@ -271,7 +312,9 @@ class SocketProducer:
             t4 = time.time()
             tensor_refs = [ray.put(tensor) for tensor in cpu_tensors]
             t5 = time.time()
-            logging.info(f"Producer {self.producer_id}: ray.put x{len(tensor_refs)} took {t5-t4:.2f}s")
+            logging.info(
+                f"Producer {self.producer_id}: ray.put x{len(tensor_refs)} took {t5 - t4:.2f}s"
+            )
 
             # Create batch ID
             if self.deterministic:
@@ -285,12 +328,15 @@ class SocketProducer:
                 producer_id=self.producer_id,
                 batch_id=batch_id,
                 physics_metadata=physics_metadata if physics_metadata else None,  # NEW
-                preprocessing_metadata=preprocessing_metadata  # NEW
+                preprocessing_metadata=preprocessing_metadata,  # NEW
             )
 
         except Exception as e:
-            logging.error(f"Producer {self.producer_id}: Failed to parse raw bytes: {e}")
+            logging.error(
+                f"Producer {self.producer_id}: Failed to parse raw bytes: {e}"
+            )
             import traceback
+
             logging.error(traceback.format_exc())
             # Return None to signal parsing failure
             return None
@@ -317,7 +363,7 @@ class SocketProducer:
             raw_bytes_ref=raw_bytes_ref,
             timestamp=time.time(),
             producer_id=self.producer_id,
-            batch_id=batch_id
+            batch_id=batch_id,
         )
 
     def stream_raw_bytes_to_queue(
@@ -325,7 +371,7 @@ class SocketProducer:
         queue_manager: ShardedQueueManager,
         total_batches: Optional[int],
         coordinator: ray.ObjectRef,
-        progress_interval: int = 10
+        progress_interval: int = 10,
     ) -> Dict[str, Any]:
         """
         Main streaming loop: socket→parse→queue flow.
@@ -347,7 +393,9 @@ class SocketProducer:
 
         # Connect to socket
         if not self._connect_socket():
-            return self._get_final_stats(success=False, error="Failed to connect to socket")
+            return self._get_final_stats(
+                success=False, error="Failed to connect to socket"
+            )
 
         start_time = time.time()
 
@@ -358,20 +406,28 @@ class SocketProducer:
                 raw_bytes = self._receive_raw_bytes()
                 if raw_bytes is None:
                     # Socket timeout or connection lost - normal termination for streaming
-                    logging.info(f"Producer {self.producer_id}: Socket closed/timeout, streaming completed normally")
+                    logging.info(
+                        f"Producer {self.producer_id}: Socket closed/timeout, streaming completed normally"
+                    )
                     break
 
                 # STEP 2: Parse immediately (S→Q1 stage)
                 data = self._parse_raw_bytes(raw_bytes)
                 if data is None:  # None means parsing failed
-                    logging.warning(f"Producer {self.producer_id}: Parsing failed for batch {self.batch_counter}, skipping")
+                    logging.warning(
+                        f"Producer {self.producer_id}: Parsing failed for batch {self.batch_counter}, skipping"
+                    )
                     continue
 
                 # STEP 3: Push to queue directly with backpressure retry (NO extra ray.put()!)
-                logging.info(f"Producer {self.producer_id}: Pushing batch {self.batch_counter} to Q1 ({len(data)} tensors)")
+                logging.info(
+                    f"Producer {self.producer_id}: Pushing batch {self.batch_counter} to Q1 ({len(data)} tensors)"
+                )
                 backoff_delay = 0.001  # Start with 1ms delay
                 while True:
-                    success = queue_manager.put(data)  # Direct put - data already contains ObjectRefs!
+                    success = queue_manager.put(
+                        data
+                    )  # Direct put - data already contains ObjectRefs!
                     if success:
                         self.stats.batches_generated += 1
                         logging.info(
@@ -382,23 +438,27 @@ class SocketProducer:
                     # Queue full - retry with same data (small wrapper stays alive → ObjectRefs preserved)
                     self.stats.backpressure_events += 1
                     time.sleep(min(backoff_delay, 0.01))
-                    backoff_delay = min(backoff_delay * 1.5, 0.01)  # Exponential backoff up to 10ms
+                    backoff_delay = min(
+                        backoff_delay * 1.5, 0.01
+                    )  # Exponential backoff up to 10ms
 
                 self.batch_counter += 1
 
                 # Progress logging
                 if self.batch_counter % progress_interval == 0:
                     elapsed = time.time() - start_time
-                    bytes_per_sec = self.stats.bytes_received / elapsed if elapsed > 0 else 0
+                    bytes_per_sec = (
+                        self.stats.bytes_received / elapsed if elapsed > 0 else 0
+                    )
                     if total_batches is not None:
                         logging.info(
                             f"Producer {self.producer_id}: {self.batch_counter}/{total_batches} batches, "
-                            f"{bytes_per_sec/1024/1024:.1f} MB/s, {self.stats.packets_received} packets"
+                            f"{bytes_per_sec / 1024 / 1024:.1f} MB/s, {self.stats.packets_received} packets"
                         )
                     else:
                         logging.info(
                             f"Producer {self.producer_id}: {self.batch_counter} batches (streaming), "
-                            f"{bytes_per_sec/1024/1024:.1f} MB/s, {self.stats.packets_received} packets"
+                            f"{bytes_per_sec / 1024 / 1024:.1f} MB/s, {self.stats.packets_received} packets"
                         )
 
         except KeyboardInterrupt:
@@ -410,7 +470,7 @@ class SocketProducer:
             # Clean up socket connection
             if self.socket:
                 self.socket.close()
-            if hasattr(self, '_zmq_context'):
+            if hasattr(self, "_zmq_context"):
                 self._zmq_context.term()
 
         # Register completion with coordinator
@@ -420,7 +480,9 @@ class SocketProducer:
         logging.info(f"Producer {self.producer_id}: Streaming completed")
         return self._get_final_stats(success=True)
 
-    def _get_final_stats(self, success: bool, error: Optional[str] = None) -> Dict[str, Any]:
+    def _get_final_stats(
+        self, success: bool, error: Optional[str] = None
+    ) -> Dict[str, Any]:
         """Get final production statistics.
 
         Args:
@@ -431,24 +493,80 @@ class SocketProducer:
             Statistics dictionary
         """
         return {
-            'producer_id': self.producer_id,
-            'success': success,
-            'error': error,
-            'batches_generated': self.stats.batches_generated,
-            'total_samples': self.stats.batches_generated,  # Expected by pipeline
-            'packets_received': self.stats.packets_received,
-            'bytes_received': self.stats.bytes_received,
-            'connection_retries': self.stats.connection_retries,
-            'queue_errors': self.stats.queue_errors,
-            'backpressure_events': self.stats.backpressure_events,
-            'producer_type': 'socket'
+            "producer_id": self.producer_id,
+            "success": success,
+            "error": error,
+            "batches_generated": self.stats.batches_generated,
+            "total_samples": self.stats.batches_generated,  # Expected by pipeline
+            "packets_received": self.stats.packets_received,
+            "bytes_received": self.stats.bytes_received,
+            "connection_retries": self.stats.connection_retries,
+            "queue_errors": self.stats.queue_errors,
+            "backpressure_events": self.stats.backpressure_events,
+            "producer_type": "socket",
         }
+
+
+def _build_node_affinity_strategies(num_producers: int) -> List:
+    """Build per-producer NodeAffinitySchedulingStrategy list from PEAKNET_NODE_LIST.
+
+    Reads the SLURM-ordered comma-separated hostnames from the PEAKNET_NODE_LIST
+    environment variable and maps each producer index to the Ray node that owns
+    its ZMQ socket port.  Returns a list of length *num_producers*; entries are
+    NodeAffinitySchedulingStrategy objects where a node was resolved, or None
+    where resolution failed (Ray default scheduler will be used for those).
+
+    Args:
+        num_producers: Number of producers to build strategies for.
+
+    Returns:
+        List of scheduling strategies (or None) of length num_producers.
+    """
+    import os
+    import socket
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    strategies: List = [None] * num_producers
+
+    alive_nodes = [n for n in ray.nodes() if n["Alive"]]
+    ip_to_node_id = {n["NodeManagerAddress"]: n["NodeID"] for n in alive_nodes}
+
+    node_list_env = os.environ.get("PEAKNET_NODE_LIST", "")
+    ordered_node_ids = []
+    for hn in (h.strip() for h in node_list_env.split(",") if h.strip()):
+        try:
+            nid = ip_to_node_id.get(socket.gethostbyname(hn))
+        except socket.gaierror:
+            nid = None
+        if nid:
+            ordered_node_ids.append(nid)
+        else:
+            logging.warning(f"Could not resolve {hn!r} to a Ray node ID; skipping")
+
+    if not ordered_node_ids:
+        logging.warning(
+            "PEAKNET_NODE_LIST unset or unresolvable — Ray default scheduler will be used"
+        )
+        return strategies
+
+    producers_per_node = max(1, num_producers // len(ordered_node_ids))
+    logging.info(
+        f"Pinning {num_producers} SocketProducers across "
+        f"{len(ordered_node_ids)} nodes ({producers_per_node}/node)"
+    )
+    for i in range(num_producers):
+        node_idx = min(i // producers_per_node, len(ordered_node_ids) - 1)
+        strategies[i] = NodeAffinitySchedulingStrategy(
+            node_id=ordered_node_ids[node_idx], soft=False
+        )
+    return strategies
 
 
 def create_socket_producers(
     num_producers: int,
     config: DataSourceConfig,
-    deterministic: bool = False
+    deterministic: bool = False,
+    pin_to_nodes: bool = True,
 ) -> List[ray.ObjectRef]:
     """Create multiple socket producer actors.
 
@@ -460,6 +578,10 @@ def create_socket_producers(
         num_producers: Ignored in socket mode (kept for API compatibility)
         config: Data source configuration with socket_addresses list
         deterministic: Use deterministic IDs for testing
+        pin_to_nodes: If True (default), pin each producer to a specific Ray node
+            via PEAKNET_NODE_LIST so lclstreamer can connect to a predictable
+            hostname per socket port.  If False, Ray places actors freely
+            (upstream default behaviour, no env var required).
 
     Returns:
         List of Ray actor references
@@ -473,30 +595,33 @@ def create_socket_producers(
             "Example: socket_addresses: [['sdfada012', 12321]]"
         )
 
-    # Socket mode: Always create 1 producer per socket (ignore num_producers parameter)
     num_sockets = len(config.socket_addresses)
-    actual_num_producers = num_sockets
+    logging.info(f"Socket mode: Creating {num_sockets} producer(s) (1 per socket)")
 
-    logging.info(
-        f"Socket mode: Creating {actual_num_producers} producer(s) "
-        f"(1 per socket, num_producers parameter ignored)"
+    strategies = (
+        _build_node_affinity_strategies(num_sockets)
+        if pin_to_nodes
+        else [None] * num_sockets
     )
 
     producers = []
-    for i in range(actual_num_producers):
-        hostname, port = config.socket_addresses[i]
+    for i, (hostname, port) in enumerate(config.socket_addresses):
         socket_address = f"tcp://{hostname}:{port}"
-
-        producer = SocketProducer.remote(
+        kwargs = dict(
             producer_id=i,
             config=config,
             socket_address=socket_address,
-            deterministic=deterministic
+            deterministic=deterministic,
         )
-        producers.append(producer)
+        actor = (
+            SocketProducer.options(scheduling_strategy=strategies[i]).remote(**kwargs)
+            if strategies[i] is not None
+            else SocketProducer.remote(**kwargs)
+        )
+        producers.append(actor)
         logging.info(f"Producer {i} → {socket_address}")
 
-    logging.info(f"Created {actual_num_producers} socket producer(s) for {num_sockets} socket(s)")
+    logging.info(f"Created {num_sockets} socket producer(s)")
     return producers
 
 
